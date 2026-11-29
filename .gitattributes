@@ -1,0 +1,2 @@
+# skripty a unity pro Linux server musí mít LF i po checkoutu na Windows (autocrlf)
+server/** text eol=lf

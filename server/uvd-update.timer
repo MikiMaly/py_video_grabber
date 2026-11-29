@@ -1,0 +1,11 @@
+[Unit]
+Description=Aktualizace yt-dlp pro UVD (každých 6 hodin)
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

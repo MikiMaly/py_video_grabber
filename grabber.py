@@ -189,7 +189,24 @@ class Job:
 class GrabberDaemon:
     def __init__(self, cfg: dict, state_path: Path):
         self.cfg = cfg
-        self.out_dir = Path(cfg["download_dir"]).expanduser().resolve()
+        # Serverový režim: složka jde měnit jen uvnitř download_root a stahuje
+        # se do temp_dir, odkud se hotový soubor přesune do cílové složky —
+        # sdílená složka (např. Nextcloud) tak nikdy neuvidí rozstažený soubor.
+        root = cfg.get("download_root")
+        self.download_root = Path(root).expanduser().resolve() if root else None
+        tmp = cfg.get("temp_dir")
+        self.temp_dir = Path(tmp).expanduser().resolve() if tmp else None
+        if self.temp_dir:
+            self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self.strip_job_prefix = bool(cfg.get("strip_job_prefix", False))
+        self._finalize_lock = threading.Lock()
+
+        try:
+            self.out_dir = self._resolve_dir(cfg["download_dir"])
+        except ValueError:
+            # uložené nastavení ukazuje mimo povolený kořen → zpátky na kořen
+            self.out_dir = self.download_root
+            cfg["download_dir"] = str(self.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
         # jobs dict is the single source of truth — no separate queue.Queue
@@ -358,8 +375,25 @@ class GrabberDaemon:
             self._enqueue_locked(job_id)
         return f"ok: job {jid} requeued"
 
+    def _resolve_dir(self, path: str) -> Path:
+        """Cesta k cílové složce; v serverovém režimu jen uvnitř download_root
+        (relativní cesta = podsložka kořene)."""
+        p = Path(path).expanduser()
+        if not self.download_root:
+            return p.resolve()
+        if not p.is_absolute():
+            p = self.download_root / p
+        p = p.resolve()
+        if p != self.download_root and self.download_root not in p.parents:
+            raise ValueError(f"Složka musí být uvnitř {self.download_root}")
+        return p
+
+    def _work_dir(self) -> Path:
+        """Kam stahuje yt-dlp / resolver: temp_dir, jinak rovnou cílová složka."""
+        return self.temp_dir or self.out_dir
+
     def set_out_dir(self, path: str) -> str:
-        p = Path(path).expanduser().resolve()
+        p = self._resolve_dir(path)
         p.mkdir(parents=True, exist_ok=True)
         with self.lock:
             self.out_dir = p
@@ -501,12 +535,71 @@ class GrabberDaemon:
                     j.status = "fail"
         return hook
 
+    def _make_post_hook(self, job: "Job"):
+        """yt-dlp volá post_hooks s cestou k finálnímu souboru (po sloučení a
+        převodu) — progress hook „finished" hlásí jen dílčí stopy."""
+        def hook(filename):
+            with self.lock:
+                j = self.jobs.get(job.job_id)
+                if j and filename:
+                    j.final_path = str(Path(filename).resolve())
+        return hook
+
+    def _js_opts(self) -> dict:
+        """JS runtime pro yt-dlp (YouTube bez něj nedá všechny formáty)."""
+        runtimes = self.cfg.get("js_runtimes") or []
+        if isinstance(runtimes, str):
+            runtimes = [r.strip() for r in runtimes.split(",") if r.strip()]
+        return {"js_runtimes": {r: {} for r in runtimes}} if runtimes else {}
+
+    def _finalize(self, job: Job) -> None:
+        """Přesune hotový soubor z temp_dir do cílové složky. Na stejném disku
+        je to jen přejmenování, takže se soubor v cíli objeví celý naráz."""
+        src = Path(job.final_path) if job.final_path else None
+        if not src or not src.is_file() or src.parent != self.temp_dir:
+            cands = [
+                p for p in self.temp_dir.glob(job.job_id + "*")
+                if p.is_file() and not p.name.endswith((".part", ".ytdl")) and ".part-Frag" not in p.name
+            ]
+            if not cands:
+                raise RuntimeError("hotový soubor se v dočasné složce nenašel")
+            src = max(cands, key=lambda p: p.stat().st_size)
+        name = src.name
+        prefix = job.job_id + "_"
+        if self.strip_job_prefix and name.startswith(prefix) and len(name) > len(prefix):
+            name = name[len(prefix):]
+        with self.lock:
+            dest_dir = self.out_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        stem, suffix = Path(name).stem, Path(name).suffix
+        with self._finalize_lock:
+            dest = dest_dir / name
+            n = 2
+            while dest.exists():
+                dest = dest_dir / f"{stem} ({n}){suffix}"
+                n += 1
+            shutil.move(str(src), str(dest))
+        with self.lock:
+            job.final_path = str(dest)
+
+    def _cleanup_temp(self, job: Job) -> None:
+        """Po definitivním selhání smaže rozstažené soubory jobu z temp_dir."""
+        if not self.temp_dir:
+            return
+        for p in self.temp_dir.glob(job.job_id + "*"):
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+
     def _build_ydl_opts(self, job: Job) -> dict:
+        work = self._work_dir()
         if job.title:
             safe_title = sanitize_filename(job.title)
-            outtmpl = str(self.out_dir / f"{job.job_id}_{safe_title}.%(ext)s")
+            outtmpl = str(work / f"{job.job_id}_{safe_title}.%(ext)s")
         else:
-            outtmpl = str(self.out_dir / f"{job.job_id}_%(title)s.%(ext)s")
+            outtmpl = str(work / f"{job.job_id}_%(title)s.%(ext)s")
 
         headers = {"User-Agent": self.cfg["user_agent"], "Referer": job.url}
         ffmpeg_loc = (self.cfg.get("ffmpeg_path") or "").strip()
@@ -540,6 +633,8 @@ class GrabberDaemon:
             "logger": _QuietLogger(),
             "http_headers": headers,
             "progress_hooks": [hook],
+            "post_hooks": [self._make_post_hook(job)],
+            **self._js_opts(),
         }
         if post:
             opts["postprocessors"] = post
@@ -560,7 +655,7 @@ class GrabberDaemon:
         title = job.title or resolved.title or job.job_id
         safe_title = sanitize_filename(title)
         ext = "mp3" if job.audio_only else "mp4"
-        dest = self.out_dir / f"{job.job_id}_{safe_title}.{ext}"
+        dest = self._work_dir() / f"{job.job_id}_{safe_title}.{ext}"
         ffmpeg_loc = (self.cfg.get("ffmpeg_path") or "").strip()
 
         site_resolvers.download_hls(
@@ -619,6 +714,7 @@ class GrabberDaemon:
                     "http_headers": headers,
                     "socket_timeout": int(self.cfg["timeout_sec"]),
                     "retries": int(self.cfg["retries"]),
+                    **self._js_opts(),
                 }
                 if ffmpeg_loc:
                     opts["ffmpeg_location"] = ffmpeg_loc
@@ -676,17 +772,20 @@ class GrabberDaemon:
                 except Exception:
                     if not self._download_via_resolver(job):
                         raise
+                work = self._work_dir()
                 if not job.final_path:
                     matches = sorted(
-                        self.out_dir.glob(job.job_id + "*"),
+                        work.glob(job.job_id + "*"),
                         key=lambda p: p.stat().st_mtime,
                         reverse=True,
                     )
                     if matches:
                         job.final_path = str(matches[0].resolve())
-                mp4 = self.out_dir / f"{job.job_id}.mp4"
+                mp4 = work / f"{job.job_id}.mp4"
                 if mp4.exists():
                     job.final_path = str(mp4.resolve())
+                if self.temp_dir:
+                    self._finalize(job)
                 try:
                     size = Path(job.final_path).stat().st_size if job.final_path else 0
                 except OSError:
@@ -718,6 +817,8 @@ class GrabberDaemon:
                         job.finished_at = time.time()
                         job.error = str(e)
                         tag = "chyba"
+                if job.status == "fail":
+                    self._cleanup_temp(job)
                 _console(tag, f"#{job.jid} {job.url}: {e}")
         with self._worker_lock:
             self._running_workers -= 1

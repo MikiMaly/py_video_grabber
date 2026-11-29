@@ -33,6 +33,8 @@ from pydantic import BaseModel
 import uvicorn
 
 daemon: GrabberDaemon | None = None
+# --server: běh na serveru (bez dialogů, složka zamčená pod kořenem, ffmpeg jen z configu)
+_server_mode: bool = False
 
 
 def _d() -> GrabberDaemon:
@@ -633,7 +635,7 @@ HTML = r"""<!DOCTYPE html>
         </select>
         <span style="color:var(--hub-text-dim);font-size:12px">Slo&#382;ka:</span>
         <input type="text" id="out-dir-input" class="folder-input" placeholder="&hellip;">
-        <button class="btn-sm" onclick="browseFolder()" title="Vybrat slo&#382;ku">&#128193;</button>
+        <button class="btn-sm" id="btn-browse" onclick="browseFolder()" title="Vybrat slo&#382;ku">&#128193;</button>
         <button class="btn-sm" onclick="changeOutDir()">Zm&#283;nit</button>
       </div>
     </div>
@@ -664,7 +666,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="settings-row">
         <label>Slo&#382;ka</label>
         <input type="text" id="cfg-download-dir" class="settings-input" placeholder="./downloads">
-        <button class="btn-sm" onclick="cfgBrowseFolder()">&#128193;</button>
+        <button class="btn-sm" id="cfg-btn-browse" onclick="cfgBrowseFolder()">&#128193;</button>
       </div>
       <div class="settings-row">
         <label>Stahování najednou</label>
@@ -1157,6 +1159,11 @@ async function refresh() {
 
     if (!folderReady) {
       document.getElementById('out-dir-input').value = s.out_dir;
+      if (s.server_mode) {
+        // na serveru není dialog pro výběr složky — píše se podsložka kořene
+        for (const id of ['btn-browse', 'cfg-btn-browse']) document.getElementById(id).style.display = 'none';
+        for (const id of ['out-dir-input', 'cfg-download-dir']) document.getElementById(id).title = 'Podsložka v ' + s.download_root;
+      }
       const sel = document.getElementById('fmt-select');
       for (let i = 0; i < sel.options.length; i++) {
         if (sel.options[i].value === s.format) { sel.selectedIndex = i; break; }
@@ -1355,6 +1362,8 @@ async def get_state():
             "auto_adapt":           _d()._auto_adapt,
             "format":               _d().cfg.get("format", "bv*+ba/b"),
             "out_dir":              str(daemon.out_dir),
+            "server_mode":          _server_mode,
+            "download_root":        str(daemon.download_root or ""),
             "shutting_down":        daemon._shutting_down,
             # finished files + what the running downloads already have on disk
             "session_bytes":        daemon.session_bytes + sum(
@@ -1468,6 +1477,9 @@ async def set_outdir(req: SetOutDirReq):
 
 @app.get("/api/browse_folder")
 async def browse_folder():
+    if _server_mode:
+        return {"ok": False, "error": "Na serveru napiš podsložku do pole Složka"}
+
     def _pick() -> str | None:
         if sys.platform == "darwin":
             import subprocess
@@ -1530,6 +1542,11 @@ async def set_config(req: SetConfigReq):
     d = _d()
     with d.lock:
         before = dict(d.cfg)
+    if _server_mode and req.ffmpeg_path is not None and req.ffmpeg_path != d.cfg.get("ffmpeg_path", ""):
+        # cesta ke spustitelnému souboru z webu = spuštění čehokoli na serveru
+        return {"ok": False, "error": "Cesta k ffmpeg se na serveru mění jen v config.yaml"}
+    if _server_mode:
+        req.ffmpeg_path = None
     try:
         if req.download_dir:
             d.set_out_dir(req.download_dir)
@@ -1652,7 +1669,7 @@ def _own_console_window(port: int) -> None:
 
 
 def main():
-    global daemon, _settings_path
+    global daemon, _settings_path, _server_mode
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
@@ -1660,23 +1677,43 @@ def main():
     # localhost only by default — the API has no auth; use 0.0.0.0 only on a trusted network
     ap.add_argument("--host",   default="127.0.0.1")
     ap.add_argument("--no-browser", action="store_true")
+    # serverový režim: download_dir z configu je kořen, ze kterého se nedá vylézt,
+    # stahuje se do temp_dir a hotové soubory jsou bez prefixu jobu
+    ap.add_argument("--server", action="store_true")
     args = ap.parse_args()
-    _own_console_window(args.port)
+    _server_mode = args.server
+    if not _server_mode:
+        _own_console_window(args.port)
 
     cfg_path = _resolve_config(args.config)
     cfg = load_config(str(cfg_path))
     data_dir = _data_dir(cfg_path.resolve().parent)
 
+    def _abs(p: str) -> str:
+        p = Path(p).expanduser()
+        return str(p if p.is_absolute() else data_dir / p)
+
+    if _server_mode:
+        cfg["download_root"] = _abs(cfg.get("download_root") or cfg["download_dir"])
+        cfg["temp_dir"] = _abs(cfg.get("temp_dir") or "./tmp")
+        cfg.setdefault("strip_job_prefix", True)
+
     # nastavení změněné v UI přebije config.yaml
     _settings_path = data_dir / "settings.json"
     _user_settings.update(_load_user_settings(_settings_path))
+    if _server_mode:
+        _user_settings.pop("ffmpeg_path", None)
     cfg.update(_user_settings)
 
     # bundled ffmpeg first, then PATH — a stale path from config is discarded
     cfg["ffmpeg_path"] = resolve_ffmpeg(cfg.get("ffmpeg_path", ""), _base, _exe_dir)
 
-    dl_dir = Path(cfg["download_dir"]).expanduser()
-    cfg["download_dir"] = str(dl_dir if dl_dir.is_absolute() else data_dir / dl_dir)
+    if _server_mode:
+        # relativní složka = podsložka kořene (GrabberDaemon ji ohlídá)
+        dl_dir = Path(cfg["download_dir"]).expanduser()
+        cfg["download_dir"] = str(dl_dir if dl_dir.is_absolute() else Path(cfg["download_root"]) / dl_dir)
+    else:
+        cfg["download_dir"] = _abs(cfg["download_dir"])
 
     state_path = Path(cfg.get("state_file", "grabber_state.json")).expanduser()
     if not state_path.is_absolute():
@@ -1687,7 +1724,7 @@ def main():
     daemon._load_state()
     daemon.start()
 
-    if not args.no_browser:
+    if not args.no_browser and not _server_mode:
         threading.Timer(1.0, lambda: webbrowser.open(f"http://localhost:{args.port}")).start()
 
     print(f"Ultimate Video Downloader -> http://localhost:{args.port}")

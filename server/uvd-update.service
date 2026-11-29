@@ -1,0 +1,8 @@
+[Unit]
+Description=Aktualizace yt-dlp pro UVD
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/uvd/update-ytdlp.sh

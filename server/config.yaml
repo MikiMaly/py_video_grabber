@@ -1,0 +1,19 @@
+# Konfigurace pro serverový režim (webapp.py --server).
+# download_dir je kořen: v UI jde zvolit jen jeho podsložka.
+# temp_dir musí být na stejném disku jako download_dir — hotový soubor se do
+# cíle jen přejmenuje, takže se tam nikdy neobjeví rozstažený.
+download_dir: "/srv/uvd/videa"
+temp_dir: "/srv/uvd/tmp"
+max_workers: 10
+timeout_sec: 60
+
+format: "bv*+ba/b"
+retries: 20
+fragment_retries: 30
+concurrent_fragments: 6
+
+user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123 Safari/537.36"
+# prázdné = ffmpeg z PATH; z webového UI se na serveru měnit nedá
+ffmpeg_path: ""
+# JS runtime pro yt-dlp (YouTube); node je v Debianu jako balíček nodejs
+js_runtimes: ["node"]

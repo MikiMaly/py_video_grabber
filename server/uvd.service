@@ -1,0 +1,49 @@
+[Unit]
+Description=Ultimate Video Downloader (serverový režim)
+After=network-online.target srv-uvd.mount
+Wants=network-online.target
+RequiresMountsFor=/srv/uvd
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+UMask=0007
+WorkingDirectory=/var/lib/uvd
+# rozpracované soubory resolveru (tempfile) na stejný disk jako cíl
+Environment=TMPDIR=/srv/uvd/tmp
+Environment=XDG_CACHE_HOME=/var/lib/uvd/cache
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/uvd/venv/bin/python /opt/uvd/app/webapp.py --server --host 0.0.0.0 --port 8080 --config /var/lib/uvd/config.yaml
+Restart=on-failure
+RestartSec=5
+
+# Zpracovává obsah z cizích webů → co nejméně práv. Kód a venv jsou jen pro
+# čtení (patří rootovi), zapisovat jde jen do dat a sdílené složky.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/uvd /srv/uvd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=2560M
+
+[Install]
+WantedBy=multi-user.target

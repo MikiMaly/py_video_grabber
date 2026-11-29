@@ -25,6 +25,16 @@ python webapp.py --port 9000 --config config.yaml
 
 Server poslouchá jen na `127.0.0.1` (API nemá přihlášení). Přístup z jiných zařízení v síti povolíš přes `--host 0.0.0.0` — jen v důvěryhodné síti.
 
+## Serverový režim (Linux)
+
+`python webapp.py --server --host 0.0.0.0` je varianta pro běh na serveru, třeba se složkou sdílenou do Nextcloudu:
+
+- `download_dir` z configu je kořen — v UI jde zvolit jen jeho podsložka, dialog pro výběr složky zmizí
+- stahuje se do `temp_dir` (musí být na stejném disku) a hotový soubor se do cíle jen přejmenuje, takže sdílená složka nikdy neuvidí rozstažený soubor; hotové soubory jsou bez prefixu jobu
+- cesta k ffmpeg se z webu měnit nedá (jen v `config.yaml`)
+
+Instalace na Debian 13: zkopírovat repo na server a spustit `sudo bash server/install.sh` — nainstaluje venv do `/opt/uvd`, data do `/var/lib/uvd` (výchozí config [`server/config.yaml`](server/config.yaml)), službu `uvd.service` běžící jako `www-data` s omezenými právy a časovač, který každých 6 h aktualizuje yt-dlp (restartuje jen když nic nestahuje). API nemá přihlášení — pouštět jen do důvěryhodné sítě (firewall) nebo za autentizační proxy.
+
 ## Rozšíření do prohlížeče (pravé tlačítko → stáhnout)
 
 Ve složce [`browser_extension/`](browser_extension) je rozšíření pro Chrome, Edge, Brave i Firefox. Na odkazu (nebo kdekoliv na stránce s videem) dáš pravé tlačítko → **Video Grabber** a vybereš:
