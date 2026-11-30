@@ -185,6 +185,11 @@ class Job:
     retry_after: float = 0.0
     audio_only: bool = False
 
+    # Serverový režim pro víc lidí: kdo úlohu zadal a kam patří hotový soubor
+    # (prázdné = jeden uživatel, cílová složka démona).
+    owner: str = ""
+    dest_dir: str = ""
+
 
 class GrabberDaemon:
     def __init__(self, cfg: dict, state_path: Path):
@@ -273,24 +278,28 @@ class GrabberDaemon:
 
     # ── public API ──
 
-    def add_url(self, url: str, priority: int = 0, audio_only: bool = False) -> str:
+    def add_url(self, url: str, priority: int = 0, audio_only: bool = False,
+                owner: str = "", dest_dir: str = "") -> str:
         url = (url or "").strip()
         if not url:
             raise ValueError("empty")
         with self.lock:
             for j in self.jobs.values():
-                if j.url == url and j.status in ("pending", "queued", "downloading"):
+                # duplicita jen u téhož člověka — dva lidi si klidně stáhnou totéž
+                if j.url == url and j.owner == owner and j.status in ("pending", "queued", "downloading"):
                     raise ValueError("duplicate")
             self._jid_counter += 1
             jid = self._jid_counter
             job_id = self._new_job_id(jid)
-            job = Job(jid=jid, job_id=job_id, url=url, added_at=time.time(), priority=priority, audio_only=audio_only)
+            job = Job(jid=jid, job_id=job_id, url=url, added_at=time.time(), priority=priority,
+                      audio_only=audio_only, owner=owner, dest_dir=dest_dir)
             self.jobs[job_id] = job
             self._jid_index[jid] = job_id
             self._enqueue_locked(job_id)
         return job_id
 
-    def add_bulk(self, urls: list[str], audio_only: bool = False, top: bool = False) -> dict:
+    def add_bulk(self, urls: list[str], audio_only: bool = False, top: bool = False,
+                 owner: str = "", dest_dir: str = "") -> dict:
         """top=True puts the URLs ahead of everything waiting (still behind running downloads)."""
         priority = 0
         if top:
@@ -304,19 +313,26 @@ class GrabberDaemon:
         skipped = 0
         for u in urls:
             try:
-                self.add_url(u.strip(), priority=priority, audio_only=audio_only)
+                self.add_url(u.strip(), priority=priority, audio_only=audio_only, owner=owner, dest_dir=dest_dir)
                 added += 1
             except ValueError as e:
-                if top and str(e) == "duplicate" and self._raise_priority(u.strip(), priority):
+                if top and str(e) == "duplicate" and self._raise_priority(u.strip(), priority, owner):
                     moved += 1
                 else:
                     skipped += 1
         return {"added": added, "moved": moved, "skipped": skipped, "total": len(urls)}
 
-    def _raise_priority(self, url: str, priority: int) -> bool:
+    def job_owner(self, jid: int) -> str | None:
+        """Kdo úlohu zadal ('' = bez vlastníka), None když úloha neexistuje."""
+        with self.lock:
+            job_id = self._jid_index.get(jid)
+            j = self.jobs.get(job_id) if job_id else None
+            return j.owner if j else None
+
+    def _raise_priority(self, url: str, priority: int, owner: str = "") -> bool:
         with self.lock:
             for j in self.jobs.values():
-                if j.url == url and j.status in ("pending", "queued"):
+                if j.url == url and j.owner == owner and j.status in ("pending", "queued"):
                     j.priority = max(j.priority, priority)
                     return True
         return False
@@ -442,6 +458,8 @@ class GrabberDaemon:
                             "error": j.error,
                             "final_path": j.final_path,
                             "audio_only": j.audio_only,
+                            "owner": j.owner,
+                            "dest_dir": j.dest_dir,
                         }
                         for j in self.jobs.values()
                     ],
@@ -464,15 +482,16 @@ class GrabberDaemon:
         if data.get("version") != 1:
             return 0
         restored = 0
-        seen_urls: set[str] = set()
+        seen_urls: set[tuple[str, str]] = set()
         max_jid = self._jid_counter
         for jd in data.get("jobs", []):
             if jd.get("status") not in ("pending", "queued", "downloading"):
                 continue
             url = str(jd.get("url", ""))
-            if not url or url in seen_urls:
+            owner = str(jd.get("owner", "") or "")
+            if not url or (owner, url) in seen_urls:
                 continue
-            seen_urls.add(url)
+            seen_urls.add((owner, url))
             jid = int(jd["jid"])
             job = Job(
                 jid=jid,
@@ -484,6 +503,8 @@ class GrabberDaemon:
                 title=str(jd.get("title", "")),
                 added_at=float(jd.get("added_at", time.time())),
                 audio_only=bool(jd.get("audio_only", False)),
+                owner=owner,
+                dest_dir=str(jd.get("dest_dir", "") or ""),
             )
             self.jobs[job.job_id] = job
             self._jid_index[jid] = job.job_id
@@ -569,7 +590,7 @@ class GrabberDaemon:
         if self.strip_job_prefix and name.startswith(prefix) and len(name) > len(prefix):
             name = name[len(prefix):]
         with self.lock:
-            dest_dir = self.out_dir
+            dest_dir = Path(job.dest_dir) if job.dest_dir else self.out_dir
         dest_dir.mkdir(parents=True, exist_ok=True)
         stem, suffix = Path(name).stem, Path(name).suffix
         with self._finalize_lock:

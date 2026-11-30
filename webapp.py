@@ -27,7 +27,9 @@ sys.path.insert(0, str(_base))
 
 from grabber import GrabberDaemon, load_config, resolve_ffmpeg, fmt_hhmmss, fmt_size
 
-from fastapi import FastAPI
+import re
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 import uvicorn
@@ -40,6 +42,58 @@ _server_mode: bool = False
 def _d() -> GrabberDaemon:
     assert daemon is not None, "Daemon not initialized"
     return daemon
+
+
+# ── víc lidí na jednom serveru (za Cloudflare Access) ──
+# Kdo stahuje, říká hlavička Cf-Access-Authenticated-User-Email — ale jen když
+# požadavek přišel přes tunel (access_proxies v configu); z jiné adresy by si ji
+# kdokoli v síti mohl podvrhnout. Přímý přístup z domácí sítě (rozšíření
+# prohlížeče) patří lan_user. Každý má složku <download_root>/<jméno> a vidí jen
+# svoje úlohy; správci (admins) vidí všechno a jen oni mění nastavení.
+# Bez access_proxies v configu se nic z toho neděje (desktop, jeden uživatel).
+_USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_multi: dict = {}
+
+
+def _who(request: Request) -> tuple[str, bool]:
+    """(uživatel, je správce); bez víceuživatelského režimu ('', True)."""
+    if not _multi:
+        return "", True
+    ip = request.client.host if request.client else ""
+    user = None
+    if ip in _multi["proxies"]:
+        email = (request.headers.get("cf-access-authenticated-user-email") or "").strip().lower()
+        if email:
+            user = _multi["users"].get(email)
+            dom = _multi["domain"]
+            if user is None and dom and email.endswith("@" + dom):
+                user = email[: -len(dom) - 1]
+    else:
+        user = _multi["lan_user"]
+    if not user or not _USER_RE.match(user):
+        raise HTTPException(status_code=403, detail="Neznámý uživatel — přihlas se znovu")
+    return user, user in _multi["admins"]
+
+
+def _user_dir(user: str) -> Path:
+    """Složka uživatele pod kořenem stahování (vytvoří ji, ať ji Nextcloud hned vidí)."""
+    p = _d().download_root / user
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _admin_only(request: Request) -> None:
+    if _multi and not _who(request)[1]:
+        raise HTTPException(status_code=403, detail="Tohle smí měnit jen správce")
+
+
+def _check_job(request: Request, jid: int) -> None:
+    """Cizí úlohu smí měnit jen správce."""
+    if not _multi:
+        return
+    user, admin = _who(request)
+    if not admin and _d().job_owner(jid) != user:
+        raise HTTPException(status_code=404, detail=f"job {jid} not found")
 
 # ──────────────────────────────────────────────
 #  HTML
@@ -1309,11 +1363,15 @@ async def root():
 
 
 @app.get("/api/state")
-async def get_state():
+async def get_state(request: Request):
     now = time.time()
+    user, admin = _who(request)
+    out_dir = str(_user_dir(user)) if _multi else None
     with daemon.lock:
+        # víc lidí: každý vidí svoje úlohy, správce všechny
+        visible = [j for j in daemon.jobs.values() if admin or j.owner == user]
         jobs_list = []
-        for j in daemon.jobs.values():
+        for j in visible:
             pct = (j.downloaded / j.total * 100) if j.total > 0 else 0
             end = j.finished_at if j.finished_at else now
             elapsed = (end - j.started_at) if j.started_at else 0
@@ -1341,6 +1399,7 @@ async def get_state():
                 "retry_after":  j.retry_after,
                 "eta_bad":      j.eta_bad,
                 "audio_only":   j.audio_only,
+                "owner":        j.owner,
                 "_sort": (
                     {"downloading": 0, "queued": 1, "pending": 2, "fail": 3, "done": 4}.get(j.status, 9),
                     -j.priority,
@@ -1352,17 +1411,19 @@ async def get_state():
             del j["_sort"]
 
         stats = {
-            "active":               sum(1 for j in daemon.jobs.values() if j.status == "downloading"),
-            "queued":               sum(1 for j in daemon.jobs.values() if j.status == "queued"),
-            "pending":              sum(1 for j in daemon.jobs.values() if j.status == "pending"),
-            "done":                 sum(1 for j in daemon.jobs.values() if j.status == "done"),
-            "fail":                 sum(1 for j in daemon.jobs.values() if j.status == "fail"),
+            "active":               sum(1 for j in visible if j.status == "downloading"),
+            "queued":               sum(1 for j in visible if j.status == "queued"),
+            "pending":              sum(1 for j in visible if j.status == "pending"),
+            "done":                 sum(1 for j in visible if j.status == "done"),
+            "fail":                 sum(1 for j in visible if j.status == "fail"),
             "workers":              _d()._max_workers,
             "concurrent_fragments": int(_d().cfg.get("concurrent_fragments", 3)),
             "auto_adapt":           _d()._auto_adapt,
             "format":               _d().cfg.get("format", "bv*+ba/b"),
-            "out_dir":              str(daemon.out_dir),
+            "out_dir":              out_dir or str(daemon.out_dir),
             "server_mode":          _server_mode,
+            "user":                 user,
+            "is_admin":             admin,
             "download_root":        str(daemon.download_root or ""),
             "shutting_down":        daemon._shutting_down,
             # finished files + what the running downloads already have on disk
@@ -1405,22 +1466,27 @@ class SetConfigReq(BaseModel):
 
 
 @app.post("/api/add_bulk")
-async def add_bulk(req: BulkReq):
-    return daemon.add_bulk(req.urls, audio_only=req.audio_only, top=req.top)
+async def add_bulk(req: BulkReq, request: Request):
+    user, _ = _who(request)
+    dest = str(_user_dir(user)) if _multi else ""
+    return daemon.add_bulk(req.urls, audio_only=req.audio_only, top=req.top, owner=user, dest_dir=dest)
 
 
 @app.post("/api/priority")
-async def bump_priority(req: PrioReq):
+async def bump_priority(req: PrioReq, request: Request):
+    _check_job(request, req.jid)
     return {"ok": True, "message": daemon.bump_priority(req.jid)}
 
 
 @app.post("/api/cancel")
-async def cancel_job(req: PrioReq):
+async def cancel_job(req: PrioReq, request: Request):
+    _check_job(request, req.jid)
     return {"ok": True, "message": daemon.cancel_job(req.jid)}
 
 
 @app.post("/api/retry")
-async def retry_job(req: PrioReq):
+async def retry_job(req: PrioReq, request: Request):
+    _check_job(request, req.jid)
     return {"ok": True, "message": daemon.retry_job(req.jid)}
 
 
@@ -1459,14 +1525,18 @@ def _remember(values: dict) -> None:
 
 
 @app.post("/api/set_format")
-async def set_format(req: FormatReq):
+async def set_format(req: FormatReq, request: Request):
+    _admin_only(request)
     _d().set_format(req.fmt)
     _remember({"format": _d().cfg["format"]})
     return {"ok": True}
 
 
 @app.post("/api/set_outdir")
-async def set_outdir(req: SetOutDirReq):
+async def set_outdir(req: SetOutDirReq, request: Request):
+    _admin_only(request)
+    if _multi:
+        return {"ok": False, "error": "Každý stahuje do své složky, ta se nemění"}
     try:
         resolved = daemon.set_out_dir(req.path)
         _remember({"download_dir": resolved})
@@ -1515,12 +1585,13 @@ async def browse_folder():
 
 
 @app.get("/api/config")
-async def get_config():
+async def get_config(request: Request):
     d = _d()
     cfg = d.cfg
     frag_ret = cfg.get("fragment_retries")
+    user, _ = _who(request)
     return {
-        "download_dir":         str(d.out_dir),
+        "download_dir":         str(_user_dir(user)) if _multi else str(d.out_dir),
         "max_workers":          d._max_workers,
         "concurrent_fragments": int(cfg.get("concurrent_fragments", 3)),
         "format":               cfg.get("format", "bv*+ba/b"),
@@ -1538,8 +1609,11 @@ async def get_config():
 
 
 @app.post("/api/set_config")
-async def set_config(req: SetConfigReq):
+async def set_config(req: SetConfigReq, request: Request):
+    _admin_only(request)
     d = _d()
+    if _multi:
+        req.download_dir = None  # složka je pevně podle uživatele
     with d.lock:
         before = dict(d.cfg)
     if _server_mode and req.ffmpeg_path is not None and req.ffmpeg_path != d.cfg.get("ffmpeg_path", ""):
@@ -1697,6 +1771,15 @@ def main():
         cfg["download_root"] = _abs(cfg.get("download_root") or cfg["download_dir"])
         cfg["temp_dir"] = _abs(cfg.get("temp_dir") or "./tmp")
         cfg.setdefault("strip_job_prefix", True)
+        # víc lidí za Cloudflare Access (viz _who); bez access_proxies jeden uživatel
+        if cfg.get("access_proxies"):
+            _multi.update({
+                "proxies":  {str(x) for x in cfg.get("access_proxies") or []},
+                "domain":   str(cfg.get("access_email_domain") or "").strip().lower(),
+                "users":    {str(k).strip().lower(): str(v) for k, v in (cfg.get("access_users") or {}).items()},
+                "lan_user": str(cfg.get("lan_user") or "") or None,
+                "admins":   {str(x) for x in cfg.get("admins") or []},
+            })
 
     # nastavení změněné v UI přebije config.yaml
     _settings_path = data_dir / "settings.json"

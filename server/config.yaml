@@ -17,3 +17,18 @@ user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML
 ffmpeg_path: ""
 # JS runtime pro yt-dlp (YouTube); node je v Debianu jako balíček nodejs
 js_runtimes: ["node"]
+
+# ── víc lidí (za Cloudflare Access) ──
+# Když je vyplněné access_proxies, každý přihlášený stahuje do vlastní složky
+# <download_dir>/<jméno> a vidí jen svoje úlohy. Jméno se bere z hlavičky
+# Cf-Access-Authenticated-User-Email, ale jen u požadavků z access_proxies
+# (stroj s cloudflared tunelem) — jinde by se dala podvrhnout.
+# access_proxies: ["192.168.0.10"]
+# jméno@access_email_domain → uživatel „jméno“ (např. účty z vlastního přihlašovacího serveru)
+# access_email_domain: "hub.example.cz"
+# další e-maily (např. přihlášení e-mailovým kódem) → uživatel
+# access_users: {"nekdo@example.com": "miki"}
+# přímý přístup z domácí sítě (rozšíření prohlížeče) jako tenhle uživatel
+# lan_user: "miki"
+# kdo vidí všechny úlohy a mění nastavení
+# admins: ["miki"]
